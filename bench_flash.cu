@@ -82,7 +82,7 @@ static float timeKernel(void (*launch)(int), int T, int reps)
 
 static float *dQ, *dK, *dV, *dS, *dOf, *dOb;
 
-static void launchFlash(int T) { flashAttention<<<(T + BR - 1)/BR, BR>>>(dQ, dK, dV, dOf, T); }
+static void launchFlash(int T) { flashAttention<<<(T + BR - 1)/BR, TH>>>(dQ, dK, dV, dOf, T); }
 static void launchBase (int T) { gpuKernel<<<(T + BASE_TPB - 1)/BASE_TPB, BASE_TPB>>>(dQ, dK, dV, dS, dOb, T); }
 
 int main()

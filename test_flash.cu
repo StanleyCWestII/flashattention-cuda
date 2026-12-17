@@ -68,7 +68,7 @@ static int run(int T, int verbose)
     cudaMemcpy(dK, hK, bytes, cudaMemcpyHostToDevice);
     cudaMemcpy(dV, hV, bytes, cudaMemcpyHostToDevice);
 
-    flashAttention<<<(T + BR - 1) / BR, BR>>>(dQ, dK, dV, dO, T);
+    flashAttention<<<(T + BR - 1) / BR, TH>>>(dQ, dK, dV, dO, T);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { printf("launch failed: %s\n", cudaGetErrorString(err)); return T; }
     cudaDeviceSynchronize();
