@@ -1,24 +1,30 @@
 # flashattention-cuda
 
-A FlashAttention kernel written from scratch in CUDA for the RTX 4090. It incorporates tiled keys and values and online softmax with no materialized attention matrix.
+A FlashAttention forward pass written from scratch in CUDA for the RTX 4090. It incorporates tiled keys and values, online softmax with no materialized attention matrix, and multi-head launches.
 
-This is a personal project I wrote to understand what FlashAttention is and sharpen my memory management skills. Because of this, it is important to note it is fast against a naive baseline. See section 6 for more details.
+This is a personal project I wrote to understand what FlashAttention is and sharpen my memory management skills. At 16 heads and T = 4096 it runs at 15.1 TFLOP/s in FP32, which is 2.0x faster than PyTorch's unfused attention and 66% of the speed of PyTorch's fused FP32 kernel. See section 7 for how to read those numbers.
 
 ## 1. Overview
 
 | File | What It Is |
 |---|---|
 | `flash_cpu.cpp` | CPU attention, written out step by step. The reference point and explains the math behind the kernel |
-| `basekernel.cu`| The naive GPU attention. Materializes the full T x T score matrix in global memory |
-|`flashattention.cu` | The actual kernel. Tiled, fused, online softmax |
-|`test_flash.cu`| Tests the correctness of the FlashAttention kernel |
-| `bench_flash.cu` | The benchmark for the kernel |
+| `basekernel.cu` | The naive GPU attention. Materializes the full T x T score matrix in global memory |
+| `flashattention.cu` | The actual kernel. Tiled, fused, online softmax, multi-head |
+| `test_flash.cu` | Correctness across 16 sequence lengths, one head |
+| `test_heads.cu` | Correctness across 1, 3 and 8 heads, every head checked against the CPU |
+| `bench_flash.cu` | Naive vs flash, one head |
+| `bench_heads.cu` | Multi-head throughput, one launch per measurement |
+| `bench_pytorch.py` | PyTorch reference timings at the same shapes |
+| `prof/prof_heads.cu` | One profiled launch for Nsight Compute |
 
 ## 2. Quick Start
 
 ```
-make test       # correctness across 16 sequence lengths
-make bench      # naive vs flash at T = 512 to 4096
+make test                  # 16 sequence lengths + multi-head correctness
+make bench                 # naive vs flash, one head, T = 512 to 4096
+make heads                 # flash at 1, 16 and 32 heads
+python bench_pytorch.py    # PyTorch at the same shapes (needs PyTorch with CUDA)
 ```
 
 Note: this requires CUDA and an sm_89 card to run.
@@ -38,69 +44,110 @@ FlashAttention does the same math but in a different order:
 
 4. **Normalize once, at the end.** Divide `O_acc` by the final `l`.
 
-The result is identical to standard attention to within float rounding. Worst observed absolute value error against the CPU reference is 1.4e-07.
+The result is identical to standard attention to within float rounding. Worst observed absolute value error against the CPU reference is 1.7e-07.
 
-## 4. Configuration and Shape 
+## 4. Configuration and Shape
 
 ```
-D = 64      # head dimension
-BR = 64     # query rows per block, one thread per row
+D  = 64     # head dimension
+BR = 64     # query rows per block
 BC = 32     # keys and values staged in shared memory per trip
+TH = 256    # threads per block
 ```
 
-One block owns 64 query rows. Each thread owns exactly one row, holds that row's Q vector and its 64-element output accumulator in registers, and walks the whole key sequence in tiles of 32. Shared memory holds `Kds[32][64]` and `Vds[32][64]`, which is 16KB per block.
+Each block owns 64 query rows of one head. Inside the block, threads work in groups of 8. Each group owns 2 query rows, and each thread in the group owns 8 of the 64 columns of both rows. A thread keeps its 8 columns of Q and its 8 columns of the output accumulator in registers for each of its 2 rows.
 
-`ptxas` reports 252 registers per thread, 0 bytes spilled, 16384 bytes of shared memory. At 64 threads per block that is 4 blocks resident per SM, or about 17% occupancy. The kernel is register-limited.
+For every key in a tile, each thread computes a partial dot product over its 8 columns. A 3-step `__shfl_xor_sync` butterfly (partners 1, 2, 4) adds the 8 partial sums, so every thread in the group ends up holding the full score. The max, `l`, and the correction are then computed redundantly by all 8 threads, which avoids another round of communication. K, V and the output all move as `float4`, two per thread per row.
+
+Multi-head runs in one launch. The grid is `ceil(T / BR) * H` blocks. Each block computes its head as `blockIdx.x / ceil(T / BR)` and its chunk within that head as `blockIdx.x % ceil(T / BR)`, then offsets every global Q, K, V and O row by `T * head`.
+
+`ptxas` reports 128 registers per thread, 16384 bytes of shared memory, and an 8 byte stack frame (4 bytes of spill stores). `__launch_bounds__(256, 2)` holds registers at 128, so 2 blocks fit per SM, which is 16 warps per SM.
 
 ## 5. Results
 
-Measured on an RTX 4090, CUDA 13.3, driver 610.57.04. Both kernels are checked against the CPU reference before anything is timed. 
+Measured on an RTX 4090, CUDA 13.3, driver 610.57.04, FP32 throughout. Every kernel is checked against the CPU reference before anything is timed.
 
-Correctness at T = 512, worst absolute error:
+**Correctness.** `test_flash` covers 16 sequence lengths from T = 1 to T = 512, chosen to land on and around every tile boundary. `test_heads` covers 1, 3 and 8 heads at 10 lengths from T = 1 to T = 1000, with the output pre-filled with NaN so any element the kernel fails to write shows up. A separate check at T = 1000, 2048, 4095 and 4096 also passes. Worst absolute error across all of them is 1.7e-07.
 
-| Kernel | Error |
-|---|---|
-| `flashattention.cu` | 1.416e-07 |
-| `basekernel.cu` | 5.588e-08 |
+**Multi-head throughput** (`make heads`):
 
-Throughput:
+| T | 16 heads ms | 16 heads TFLOP/s | 32 heads ms | 32 heads TFLOP/s |
+|---|---|---|---|---|
+| 512 | 0.087 | 12.34 | 0.153 | 13.99 |
+| 1024 | 0.300 | 14.32 | 0.585 | 14.69 |
+| 2048 | 1.159 | 14.82 | 2.281 | 15.06 |
+| 4096 | 4.555 | 15.09 | 9.060 | 15.17 |
 
-| T | Naive ms | Flash ms | Speedup | S Matrix The Naive Kernel Writes | Flash GFLOP/s |
+**Against PyTorch** (`bench_pytorch.py`, torch 2.14.1+cu130, TF32 disabled, 16 heads). "Fused" is PyTorch's memory-efficient attention kernel. "Unfused" is matmul, softmax and matmul as separate kernels, which writes the full score matrix.
+
+| T | This kernel | PyTorch fused | PyTorch unfused | % of fused speed | vs unfused |
 |---|---|---|---|---|---|
-| 512 | 14.871 | 0.121 | 123.07x | 1.0MB | 555.4 |
-| 1024 | 29.828 | 0.235 | 126.79x | 4.0MB | 1141.0 |
-| 2048 | 59.766 | 0.462 | 129.41x | 16.0MB | 2325.0 |
-| 4096 | 120.078 | 0.921 | 130.44x | 64.0MB | 4665.5 |
+| 512 | 0.087 ms | 0.077 ms | 0.118 ms | 89% | 1.36x faster |
+| 1024 | 0.300 | 0.214 | 0.575 | 71% | 1.92x faster |
+| 2048 | 1.159 | 0.783 | 2.356 | 68% | 2.03x faster |
+| 4096 | 4.555 | 3.027 | 9.368 | 66% | 2.06x faster |
 
-Correctness sweep: 16 sequence lengths from T = 1 to T = 512, chosen to land on and around every tile boundary (1, 2, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 200, 256, 384, 512). All match the CPU reference.
+PyTorch's fused path was checked against an FP64 reference (worst error 6.5e-07), so it is a true FP32 kernel, not TF32.
 
-## 6. Read The Speedup Honestly
+**One head vs my naive kernel** (`make bench`):
 
-The 130x is against my own naive kernel, not against a real implementation. The naive kernel is deliberately unoptimized: one thread per query row, no shared memory, and a full T x T round trip through global memory. The speedup is real, but there is still a lot left on the table.
+| T | Naive ms | Flash ms | Speedup | S Matrix The Naive Kernel Writes |
+|---|---|---|---|---|
+| 512 | 14.898 | 0.084 | 177.5x | 1.0 MB |
+| 1024 | 29.875 | 0.165 | 181.2x | 4.0 MB |
+| 2048 | 59.720 | 0.327 | 182.8x | 16.0 MB |
+| 4096 | 119.569 | 0.650 | 183.9x | 64.0 MB |
 
-At T = 4096, the kernel sustains ~4.7 TFLOP/s. The 4090 performs ~83 TFLOP/s, so `flashattention.cu` sits at ~6% of peak. Real FlashAttention implements tensor cores and half precision, which I did not touch. These techniques are outside of my current knowledge base, but I do want to learn them soon.
+## 6. Optimization Ladder
 
-83 TFLOP/s is not the right ceiling for this kernel shape, though. Both inner loops (`flashattention.cu:91` and `:122`) do one shared-memory read per multiply-add. Per SM per cycle, Ada issues 128 FP32 FMAs but only 32 shared loads, so a loop with one load per FMA runs at most 1/4 of peak, which is about 21 TFLOP/s. That makes the realistic ceiling for this design near 20 TFLOP/s, and 4.7 is about 22% of it. This is a static estimate from the instruction mix. I have not confirmed it with Nsight Compute.
+Each step was measured at T = 4096. The first four rows are one head. Every row after "Heads" is 16 heads, which is the realistic case.
 
-## 7. Limitations
+| Step | Change | Time | TFLOP/s |
+|---|---|---|---|
+| v1 | One thread per query row, BR = 64, 252 registers | 0.921 ms | 4.66 |
+| 16 threads per row | Split D across 16 threads, shuffle reduction, BR = 32 | 0.484 ms | 8.87 |
+| float4 | Vector loads and stores for K, V, O | 0.478 ms | 8.98 |
+| 2 rows per thread | One K and V load feeds both rows | 0.395 ms | 10.87 |
+| Heads | One launch, `ceil(T / BR) * H` blocks, 16 heads | 6.251 ms | 10.99 |
+| Launch bounds | `__launch_bounds__(256, 2)`: 139 to 128 registers, 1 to 2 blocks per SM | 5.759 ms | 11.93 |
+| 8 threads per row | 8 columns per thread, BR = 64, 3 shuffle steps instead of 4 | 4.555 ms | 15.09 |
 
-- **No 2D tiling.** One thread per query row is the single biggest limiter. Each thread carries a 64-float accumulator, which is what drives registers to 252 and occupancy to 17%. 
+What drove each step:
+
+- **v1 to 16 threads per row.** Nsight Compute showed v1 launched only 64 blocks on 128 SMs, at about 2 warps per SM, limited by 252 registers per thread. Splitting each row across 16 threads cut registers and filled the GPU.
+- **Launch bounds.** At 139 registers, only 1 block of 256 threads fit per SM. Capping at 128 let a second block fit. The compiler spilled a few bytes to reach 128, and Nsight confirmed the spill traffic was small next to the shared memory traffic.
+- **8 threads per row.** A per-instruction breakdown of the stall samples on the launch bounds version showed shuffles were the single largest cost: 39.6% of all stall samples, against 15.4% for shared loads and 10.7% for FMAs. The kernel issued 537 million shuffles against 1,632 million FMAs, and shuffles share the MIO queue with shared memory at about a quarter of FMA throughput. Halving the threads per row keeps the same 64 FMAs per score but drops the shuffles per score from 64 to 24.
+
+## 7. Read The Numbers Honestly
+
+- **The 180x is against my own naive kernel,** which is deliberately unoptimized. The meaningful comparison is PyTorch.
+- **I beat PyTorch's unfused path** by about 2x from T = 1024 up. That is the comparison FlashAttention exists to win: same math, same precision, no score matrix in memory.
+- **I do not beat PyTorch's fused kernel.** I am at 66% of its speed at T = 4096 and 89% at T = 512.
+- **Single head got slower in the last step.** Moving to BR = 64 halved the number of blocks, so one head at T = 4096 is only 64 blocks on 128 SMs. One head went from 0.395 ms to 0.650 ms while 16 heads went from 5.759 ms to 4.555 ms. Real attention always runs many heads, so I kept the version that is faster there.
+- **15.1 TFLOP/s is about 18% of the 4090's ~83 TFLOP/s FP32 peak.** Real FlashAttention reaches its speed with tensor cores and half precision, which this kernel does not use.
+- **PyTorch was timed in a separate process,** with the same shapes and the same warmup, not interleaved with my kernel. Repeat runs agreed within a few percent.
+- **The current version has not been re-profiled.** The shuffle diagnosis above comes from the version before it.
+
+## 8. Limitations
+
 - **FP32 only, no tensor cores.**
 - **D is fixed at 64** by `#define`, not a runtime parameter.
 - **Forward pass only.** No backward pass, so this cannot train anything.
-- **No causal masking**, no dropout, no attention bias, no multi-head batching. Single head, full bidirectional attention.
+- **No causal masking,** no dropout, no attention bias. Full bidirectional attention.
+- **Heads, not batch.** Batch is supported only by folding it into H, since both are independent problems laid out back to back.
+- **One head at small T leaves most of the GPU idle,** because the grid is `ceil(T / 64)` blocks per head.
 - **No `cudaMemcpyAsync` or stream overlap.** Timing is kernel time only.
 - Arch is hardcoded to sm_89 in the Makefile.
 
-## 8. Authorship and References
+## 9. Authorship and References
 
 | Mine | AI-Assisted: Tooling, Instrumentation, Measurement |
 |---|---|
-| `flash_cpu.cpp` | `test_flash.cu` |
-| `basekernel.cu` | `bench_flash.cu` |
-| `flashattention.cu` | `Makefile` |
+| `flash_cpu.cpp` | `test_flash.cu`, `test_heads.cu` |
+| `basekernel.cu` | `bench_flash.cu`, `bench_heads.cu`, `bench_pytorch.py` |
+| `flashattention.cu` | `prof/prof_heads.cu`, `Makefile` |
 
-Every kernel in this repo is mine, completely. The tests and benchmarks were built with AI assistance.
+Every kernel in this repo is mine, completely. The tests, benchmarks and profiling harness were built with AI assistance.
 
 - Hwu, Kirk, and El Hajj, *Programming Massively Parallel Processors*, 5th Edition.
 - Dao, Fu, Ermon, Rudra, and Ré, *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness* (2022).

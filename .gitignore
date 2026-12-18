@@ -3,3 +3,8 @@ bench_flash
 *.o
 *.out
 a.out
+test_heads
+bench_heads
+bench_flash_prof
+prof/prof_heads
+*.ncu-repz
