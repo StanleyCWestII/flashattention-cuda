@@ -118,16 +118,18 @@ What drove each step:
 - **v1 to 16 threads per row.** Nsight Compute showed v1 launched only 64 blocks on 128 SMs, at about 2 warps per SM, limited by 252 registers per thread. Splitting each row across 16 threads cut registers and filled the GPU.
 - **Launch bounds.** At 139 registers, only 1 block of 256 threads fit per SM. Capping at 128 let a second block fit. The compiler spilled a few bytes to reach 128, and Nsight confirmed the spill traffic was small next to the shared memory traffic.
 - **8 threads per row.** A per-instruction breakdown of the stall samples on the launch bounds version showed shuffles were the single largest cost: 39.6% of all stall samples, against 15.4% for shared loads and 10.7% for FMAs. The kernel issued 537 million shuffles against 1,632 million FMAs, and shuffles share the MIO queue with shared memory at about a quarter of FMA throughput. Halving the threads per row keeps the same 64 FMAs per score but drops the shuffles per score from 64 to 24.
+- **Bank conflict swap.** Profiling the 8 threads per row version showed `mio_throttle` at 53% of all stall samples, and every shared `float4` load and store taking 8 wavefronts where 4 is the minimum. Each group of 8 threads starts at columns 0, 8, ..., 56, so the thread at column 32 lands on the same banks as the thread at column 0 in the same instruction. Threads 4-7 now load and store their two halves in the opposite order, so all 8 threads hit different banks in every instruction. Q is loaded and O is stored in that same swapped order so every column still lines up.
 
 ## 7. Read The Numbers Honestly
 
 - **The 250x is against my own naive kernel,** which is deliberately unoptimized. The meaningful comparison is PyTorch.
 - **I beat PyTorch's unfused path** by 1.8x to 2.9x at every length. That is the comparison FlashAttention exists to win: same math, same precision, no score matrix in memory.
-- **I do not beat PyTorch's fused kernel.** I am at 66% of its speed at T = 4096 and 89% at T = 512.
-- **Single head got slower in the last step.** Moving to BR = 64 halved the number of blocks, so one head at T = 4096 is only 64 blocks on 128 SMs. One head went from 0.395 ms to 0.650 ms while 16 heads went from 5.759 ms to 4.555 ms. Real attention always runs many heads, so I kept the version that is faster there.
+- **I mostly do not beat PyTorch's fused kernel.** I am at 90% of its speed at T = 4096 and 97% to 99% at T = 1024 and 2048. T = 512 is the one length where I am faster, at 117%.
+- **Single head got slower in the last step.** Moving to BR = 64 halved the number of blocks, so one head at T = 4096 is only 64 blocks on 128 SMs. One head went from 0.395 ms to 0.650 ms while 16 heads went from 5.759 ms to 4.555 ms. Real attention always runs many heads, so I kept the version that is faster there. The bank conflict fix brought one head back down to 0.472 ms, still slower than 0.395 ms.
 - **20.5 TFLOP/s is about 25% of the 4090's ~83 TFLOP/s FP32 peak.** Real FlashAttention reaches its speed with tensor cores and half precision, which this kernel does not use.
 - **PyTorch was timed in a separate process,** with the same shapes and the same warmup, not interleaved with my kernel. Repeat runs agreed within a few percent.
-- **The current version has not been re-profiled.** The shuffle diagnosis above comes from the version before it.
+- **The current version has not been re-profiled.** The bank conflict diagnosis above comes from the version before it.
+- **T = 4096 at 16 heads is noisy.** Repeat runs land anywhere from 3.15 to 3.43 ms. The tables use the median of 11 runs, 3.356 ms.
 
 ## 8. Limitations
 
