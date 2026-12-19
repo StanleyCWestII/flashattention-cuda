@@ -38,9 +38,9 @@
 __global__ __launch_bounds__(256, 2)
 
 // Kernel Layout:
-// 128 blocks, 256 threads per block, 8 warps per SM
-// Each block handles 32 query rows
-// 16 threads share each row. Each thread owns 4 columns of 2 rows
+// ceil(T/BR) * H blocks, 256 threads per block, 16 warps per SM
+// Each block handles 64 query rows
+// 8 threads share each row. Each thread owns 8 columns of 2 rows
 
 // Q, K, and V are input matrices. O is the output matrix
 // Q holds query vectors
@@ -62,37 +62,58 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
     float lR1 = 0.0f; // stores the sum of e^(score - m) weights
     float lR2 = 0.0f; // for row 2
 
+    // to avoid bank conflicts, we establish an offset where threads 0-3 are 0 during instruction
+    // 1 and 4 during instruction 2; threads 4-7 are 4 during instruction 1 and 0 during instruction
+    // 2
+    int first = ((tx % 8) >= 4) * 4;
+    int second = ((tx % 8) < 4) * 4;
+
     float QSR1[R]; // each thread gets its own QS for row 1
     float QSR2[R]; // for row 2
 
     // loads Q into float
     // there are 4096 query rows, so incase T is uneven we guard it
-    // bx*BR moves to the first row of each block; tx/16 jumps to which row in that block
+    // bx*BR moves to the first row of each block; (tx/8) * 2 jumps to which row in that block
     if ((bx*BR + ((tx / 8) * 2)) < T)
     {
         // goes to 4
-        for (int i = 0; i < R; ++i)
+        for (int i = 0; i < R / 2; ++i)
         {
             // (T * hx) starts at the head's owned rows
             // *D jumps to the row's column 0
             // ((tx % 8) * 8) gives you the column to start with for each thread
-            // + i walks the thread's four owned columns
-            QSR1[i] = Q[(bx*BR + ((tx / 8) * 2) + (T * hx)) * D + ((tx % 8) * 8) + i];
+            // + i walks the thread's eight owned columns
+            QSR1[i] = Q[(bx*BR + ((tx / 8) * 2) + (T * hx)) * D + ((tx % 8) * 8) + first + i];
+        }
+
+        // goes to 4
+        for (int i = 0; i < R / 2; ++i)
+        {
+            // (T * hx) starts at the head's owned rows
+            // *D jumps to the row's column 0
+            // ((tx % 8) * 8) gives you the column to start with for each thread
+            // + i walks the thread's eight owned columns
+            QSR1[i+4] = Q[(bx*BR + ((tx / 8) * 2) + (T * hx)) * D + ((tx % 8) * 8) + second + i];
         }
     }
 
     // same as the loop above, just handles row 2
     if ((bx*BR + ((tx / 8) * 2) + 1) < T)
     {
-        for (int i = 0; i < R; ++i)
+        for (int i = 0; i < R / 2; ++i)
         {
-            QSR2[i] = Q[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + ((tx % 8) * 8) + i];
+            QSR2[i] = Q[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + ((tx % 8) * 8) + first + i];
+        }
+
+        for (int i = 0; i < R / 2; ++i)
+        {
+            QSR2[i+4] = Q[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + ((tx % 8) * 8) + second + i];
         }
     }
 
-    float accR1[R] {0.0f}; // holds the sum of every weight * one column of V, for each four columns a thread owns
+    float accR1[R] {0.0f}; // holds the sum of every weight * one column of V, for each eight columns a thread owns
     float accR2[R] {0.0f}; // row 2
-    float weightR1[BC]; // stores weightR1s for each thread owning 4 columns, each 32 rows tall
+    float weightR1[BC]; // stores weightR1s for each thread owning 8 columns, each 32 rows tall
     float weightR2[BC]; // row 2
 
     // runs over all 4096 keys, 32 at a time, equaling 128 trips
@@ -108,20 +129,20 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
         if ((i*BC + row) < T)
         {
             // grabs float values from global memory
-            float4 kLoadR1 = *reinterpret_cast<float4*>(&K[(i*BC + row + (T * hx)) * D + col]);
-            float4 vLoadR1 = *reinterpret_cast<float4*>(&V[(i*BC + row + (T * hx)) * D + col]);
+            float4 kLoadR1 = *reinterpret_cast<float4*>(&K[(i*BC + row + (T * hx)) * D + col + first]);
+            float4 vLoadR1 = *reinterpret_cast<float4*>(&V[(i*BC + row + (T * hx)) * D + col + first]);
 
             // second float4 on the same key row
-            float4 kLoadR2 = *reinterpret_cast<float4*>(&K[(i*BC + row + (T * hx)) * D + col + 4]);
-            float4 vLoadR2 = *reinterpret_cast<float4*>(&V[(i*BC + row + (T * hx)) * D + col + 4]);
+            float4 kLoadR2 = *reinterpret_cast<float4*>(&K[(i*BC + row + (T * hx)) * D + col + second]);
+            float4 vLoadR2 = *reinterpret_cast<float4*>(&V[(i*BC + row + (T * hx)) * D + col + second]);
 
             // pushes float values into shared memory
-            *reinterpret_cast<float4*>(&Kds[row][col]) = kLoadR1;
-            *reinterpret_cast<float4*>(&Vds[row][col]) = vLoadR1;
+            *reinterpret_cast<float4*>(&Kds[row][col + first]) = kLoadR1;
+            *reinterpret_cast<float4*>(&Vds[row][col + first]) = vLoadR1;
 
             // second float4 on the same key row
-            *reinterpret_cast<float4*>(&Kds[row][col + 4]) = kLoadR2;
-            *reinterpret_cast<float4*>(&Vds[row][col + 4]) = vLoadR2;
+            *reinterpret_cast<float4*>(&Kds[row][col + second]) = kLoadR2;
+            *reinterpret_cast<float4*>(&Vds[row][col + second]) = vLoadR2;
         }
 
         // for values past global memory, resets them to 0 to avoid NaN
@@ -144,11 +165,11 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
             float sumR1 = 0.0f; // holds the local sum for Q * K operations
             float sumR2 = 0.0f; // for row 2
 
-            // grabs all four key floats in one request
+            // grabs all eight key floats in two requests
             // we do not need an additional R2 load because both query rows the thread handles reuses
             // the same key columns
-            float4 sumLoad1 = *reinterpret_cast<float4*>(&Kds[j][(tx % 8) * 8]);
-            float4 sumLoad2 = *reinterpret_cast<float4*>(&Kds[j][(tx % 8) * 8 + 4]);
+            float4 sumLoad1 = *reinterpret_cast<float4*>(&Kds[j][(tx % 8) * 8 + first]);
+            float4 sumLoad2 = *reinterpret_cast<float4*>(&Kds[j][(tx % 8) * 8 + second]);
 
             // forms scores for each query and key
             sumR1 += QSR1[0] * sumLoad1.x;
@@ -171,8 +192,8 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
             sumR2 += QSR2[6] * sumLoad2.z;
             sumR2 += QSR2[7] * sumLoad2.w;
 
-            // sumR1 only holds 4 floating values, so we call on other threads in the warp to offer their values.
-            // 16 threads holds 64 floats, so it walks to 16. the stride is doubling because __shfl_xor_sync
+            // sumR1 only holds 8 floating values, so we call on other threads in the warp to offer their values.
+            // 8 threads holds 64 floats, so it walks to 8. the stride is doubling because __shfl_xor_sync
             // decides the partner lane off of a xor
             for (int k = 1; k < 8; k += k)
             {
@@ -246,9 +267,9 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
             lR1 += weightR1[j]; // accumulates all the weights to the running sum
             lR2 += weightR2[j]; // for row 2
 
-            // like sumLoad, we only need the four V columns this thread owns
-            float4 accLoad1 = *reinterpret_cast<float4*>(&Vds[j][(tx % 8) * 8]);
-            float4 accLoad2 = *reinterpret_cast<float4*>(&Vds[j][(tx % 8) * 8 + 4]);
+            // like sumLoad, we only need the eight V columns this thread owns
+            float4 accLoad1 = *reinterpret_cast<float4*>(&Vds[j][(tx % 8) * 8 + first]);
+            float4 accLoad2 = *reinterpret_cast<float4*>(&Vds[j][(tx % 8) * 8 + second]);
 
             // accumulates all the V values scaled by their respective weights
             accR1[0] += weightR1[j] * accLoad1.x;
@@ -290,8 +311,8 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
         oLoad2.w /= lR1;
 
         // writes each output into the output matrix
-        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2 + (T * hx))) * D + (tx % 8) * 8]) = oLoad1;
-        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2 + (T * hx))) * D + (tx % 8) * 8] + 4) = oLoad2;
+        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2 + (T * hx))) * D + (tx % 8) * 8 + first]) = oLoad1;
+        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2 + (T * hx))) * D + (tx % 8) * 8] + second) = oLoad2;
     }
 
     // for row 2
@@ -309,7 +330,7 @@ void flashAttention(float* Q, float* K, float* V, float* O, int T)
         oLoad2.z /= lR2;
         oLoad2.w /= lR2;
 
-        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + (tx % 8) * 8]) = oLoad1;
-        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + (tx % 8) * 8 + 4]) = oLoad2;
+        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + (tx % 8) * 8 + first]) = oLoad1;
+        *reinterpret_cast<float4*>(&O[(bx*BR + ((tx / 8) * 2) + (T * hx) + 1) * D + (tx % 8) * 8 + second]) = oLoad2;
     }
 }
