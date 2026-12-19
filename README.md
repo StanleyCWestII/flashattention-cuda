@@ -2,7 +2,7 @@
 
 A FlashAttention forward pass written from scratch in CUDA for the RTX 4090. It incorporates tiled keys and values, online softmax with no materialized attention matrix, and multi-head launches.
 
-This is a personal project I wrote to understand what FlashAttention is and sharpen my memory management skills. At 16 heads and T = 4096 it runs at 15.1 TFLOP/s in FP32, which is 2.0x faster than PyTorch's unfused attention and 66% of the speed of PyTorch's fused FP32 kernel. See section 7 for how to read those numbers.
+This is a personal project I wrote to understand what FlashAttention is and sharpen my memory management skills. At 16 heads and T = 4096 it runs at 20.5 TFLOP/s in FP32, which is 2.8x faster than PyTorch's unfused attention and 90% of the speed of PyTorch's fused FP32 kernel. See section 7 for how to read those numbers.
 
 ## 1. Overview
 
@@ -65,7 +65,7 @@ Multi-head runs in one launch. The grid is `ceil(T / BR) * H` blocks. Each block
 
 ## 5. Results
 
-Measured on an RTX 4090, CUDA 13.3, driver 610.57.04, FP32 throughout. Every kernel is checked against the CPU reference before anything is timed.
+Measured on an RTX 4090, CUDA 13.5, driver 610.57.04, FP32 throughout. Every kernel is checked against the CPU reference before anything is timed.
 
 **Correctness.** `test_flash` covers 16 sequence lengths from T = 1 to T = 512, chosen to land on and around every tile boundary. `test_heads` covers 1, 3 and 8 heads at 10 lengths from T = 1 to T = 1000, with the output pre-filled with NaN so any element the kernel fails to write shows up. A separate check at T = 1000, 2048, 4095 and 4096 also passes. Worst absolute error across all of them is 1.7e-07.
 
@@ -73,19 +73,19 @@ Measured on an RTX 4090, CUDA 13.3, driver 610.57.04, FP32 throughout. Every ker
 
 | T | 16 heads ms | 16 heads TFLOP/s | 32 heads ms | 32 heads TFLOP/s |
 |---|---|---|---|---|
-| 512 | 0.087 | 12.34 | 0.153 | 13.99 |
-| 1024 | 0.300 | 14.32 | 0.585 | 14.69 |
-| 2048 | 1.159 | 14.82 | 2.281 | 15.06 |
-| 4096 | 4.555 | 15.09 | 9.060 | 15.17 |
+| 512 | 0.066 | 16.38 | 0.122 | 17.62 |
+| 1024 | 0.216 | 19.90 | 0.453 | 18.98 |
+| 2048 | 0.808 | 21.26 | 1.730 | 19.87 |
+| 4096 | 3.356 | 20.48 | 6.892 | 19.94 |
 
 **Against PyTorch** (`bench_pytorch.py`, torch 2.14.1+cu130, TF32 disabled, 16 heads). "Fused" is PyTorch's memory-efficient attention kernel. "Unfused" is matmul, softmax and matmul as separate kernels, which writes the full score matrix.
 
 | T | This kernel | PyTorch fused | PyTorch unfused | % of fused speed | vs unfused |
 |---|---|---|---|---|---|
-| 512 | 0.087 ms | 0.077 ms | 0.118 ms | 89% | 1.36x faster |
-| 1024 | 0.300 | 0.214 | 0.575 | 71% | 1.92x faster |
-| 2048 | 1.159 | 0.783 | 2.356 | 68% | 2.03x faster |
-| 4096 | 4.555 | 3.027 | 9.368 | 66% | 2.06x faster |
+| 512 | 0.066 ms | 0.077 ms | 0.118 ms | 117% | 1.79x faster |
+| 1024 | 0.216 | 0.214 | 0.575 | 99% | 2.66x faster |
+| 2048 | 0.808 | 0.783 | 2.356 | 97% | 2.92x faster |
+| 4096 | 3.356 | 3.027 | 9.368 | 90% | 2.79x faster |
 
 PyTorch's fused path was checked against an FP64 reference (worst error 6.5e-07), so it is a true FP32 kernel, not TF32.
 
@@ -93,10 +93,10 @@ PyTorch's fused path was checked against an FP64 reference (worst error 6.5e-07)
 
 | T | Naive ms | Flash ms | Speedup | S Matrix The Naive Kernel Writes |
 |---|---|---|---|---|
-| 512 | 14.898 | 0.084 | 177.5x | 1.0 MB |
-| 1024 | 29.875 | 0.165 | 181.2x | 4.0 MB |
-| 2048 | 59.720 | 0.327 | 182.8x | 16.0 MB |
-| 4096 | 119.569 | 0.650 | 183.9x | 64.0 MB |
+| 512 | 14.888 | 0.061 | 242.3x | 1.0 MB |
+| 1024 | 29.858 | 0.120 | 249.4x | 4.0 MB |
+| 2048 | 59.779 | 0.237 | 252.3x | 16.0 MB |
+| 4096 | 119.922 | 0.472 | 254.0x | 64.0 MB |
 
 ## 6. Optimization Ladder
 
@@ -111,6 +111,7 @@ Each step was measured at T = 4096. The first four rows are one head. Every row 
 | Heads | One launch, `ceil(T / BR) * H` blocks, 16 heads | 6.251 ms | 10.99 |
 | Launch bounds | `__launch_bounds__(256, 2)`: 139 to 128 registers, 1 to 2 blocks per SM | 5.759 ms | 11.93 |
 | 8 threads per row | 8 columns per thread, BR = 64, 3 shuffle steps instead of 4 | 4.555 ms | 15.09 |
+| Bank conflict swap | Threads 4-7 of each group load and store their two `float4` halves in the opposite order | 3.356 ms | 20.48 |
 
 What drove each step:
 
@@ -120,11 +121,11 @@ What drove each step:
 
 ## 7. Read The Numbers Honestly
 
-- **The 180x is against my own naive kernel,** which is deliberately unoptimized. The meaningful comparison is PyTorch.
-- **I beat PyTorch's unfused path** by about 2x from T = 1024 up. That is the comparison FlashAttention exists to win: same math, same precision, no score matrix in memory.
+- **The 250x is against my own naive kernel,** which is deliberately unoptimized. The meaningful comparison is PyTorch.
+- **I beat PyTorch's unfused path** by 1.8x to 2.9x at every length. That is the comparison FlashAttention exists to win: same math, same precision, no score matrix in memory.
 - **I do not beat PyTorch's fused kernel.** I am at 66% of its speed at T = 4096 and 89% at T = 512.
 - **Single head got slower in the last step.** Moving to BR = 64 halved the number of blocks, so one head at T = 4096 is only 64 blocks on 128 SMs. One head went from 0.395 ms to 0.650 ms while 16 heads went from 5.759 ms to 4.555 ms. Real attention always runs many heads, so I kept the version that is faster there.
-- **15.1 TFLOP/s is about 18% of the 4090's ~83 TFLOP/s FP32 peak.** Real FlashAttention reaches its speed with tensor cores and half precision, which this kernel does not use.
+- **20.5 TFLOP/s is about 25% of the 4090's ~83 TFLOP/s FP32 peak.** Real FlashAttention reaches its speed with tensor cores and half precision, which this kernel does not use.
 - **PyTorch was timed in a separate process,** with the same shapes and the same warmup, not interleaved with my kernel. Repeat runs agreed within a few percent.
 - **The current version has not been re-profiled.** The shuffle diagnosis above comes from the version before it.
 
